@@ -77,13 +77,8 @@ impl<T: Clone> SearchLabels<T> {
         let star = search
             .find('*')
             .expect("internal error. previous check should have caught this");
-        if star != search.chars().count() - 1
-            && search
-                .chars()
-                .nth(star + 1)
-                .expect("should have been short circuited")
-                != '.'
-        {
+        let after_star = &search[star + 1..];
+        if !after_star.is_empty() && !after_star.starts_with('.') {
             return Err(RdapServerError::InvalidArg(
                 "Search string asterisk ('*') must terminate domain label".to_string(),
             ));
@@ -240,6 +235,23 @@ mod tests {
 
         // THEN
         assert!(actual.is_err());
+    }
+
+    #[test]
+    fn test_name_labels_search_non_ascii_label() {
+        // GIVEN
+        let mut labels = SearchLabels::name_labels().build();
+        // A very Norwegian name to match:
+        labels.insert("Gøril Øygårdvær", "Gøril Øygårdvær".to_owned());
+        // And a common French name to not match:
+        labels.insert("François Müller", "François Müller".to_owned());
+        // No joke. https://www.reddit.com/r/MapPorn/comments/1xyyzvm/
+
+        // WHEN
+        let actual = labels.search("Gøril *").expect("search is invalid");
+
+        // THEN
+        assert_eq!(actual, vec!["Gøril Øygårdvær".to_string()]);
     }
 
     #[test]
