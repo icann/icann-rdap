@@ -483,6 +483,8 @@ where
 
 #[cfg(test)]
 mod test {
+    use std::sync::Mutex;
+
     use icann_rdap_common::{
         httpdata::HttpData,
         iana::{IanaRegistry, IanaRegistryType},
@@ -498,6 +500,94 @@ mod test {
 
     use super::{BootstrapStore, MemoryBootstrapStore};
 
+    struct RecordingBootstrapStore {
+        inner: MemoryBootstrapStore,
+        checked_registry: Mutex<Option<IanaRegistryType>>,
+    }
+
+    impl RecordingBootstrapStore {
+        fn populated() -> Self {
+            let inner = MemoryBootstrapStore::new();
+            let fixtures: &[(IanaRegistryType, &str)] = &[
+                (
+                    IanaRegistryType::RdapBootstrapDns,
+                    r#"{"version":"1.0","publication":"2024-01-07T10:11:12Z","services":[[["org"],["https://dns.example.org/"]]]}"#,
+                ),
+                (
+                    IanaRegistryType::RdapBootstrapAsn,
+                    r#"{"version":"1.0","publication":"2024-01-07T10:11:12Z","services":[[["64512-65534"],["https://asn.example.org/"]]]}"#,
+                ),
+                (
+                    IanaRegistryType::RdapBootstrapIpv4,
+                    r#"{"version":"1.0","publication":"2024-01-07T10:11:12Z","services":[[["192.0.0.0/8"],["https://ipv4.example.org/"]]]}"#,
+                ),
+                (
+                    IanaRegistryType::RdapBootstrapIpv6,
+                    r#"{"version":"1.0","publication":"2024-01-07T10:11:12Z","services":[[["2001:db8::/32"],["https://ipv6.example.org/"]]]}"#,
+                ),
+                (
+                    IanaRegistryType::RdapObjectTags,
+                    r#"{"version":"1.0","publication":"2024-01-07T10:11:12Z","services":[[["contact@example.org"],["YYYY"],["https://tag.example.org/"]]]}"#,
+                ),
+            ];
+            for (reg_type, json) in fixtures {
+                let registry = serde_json::from_str::<IanaRegistry>(json)
+                    .expect("cannot parse test bootstrap registry");
+                inner
+                    .put_bootstrap_registry(reg_type, registry, HttpData::example().build())
+                    .expect("put test bootstrap registry");
+            }
+            Self {
+                inner,
+                checked_registry: Mutex::new(None),
+            }
+        }
+
+        fn checked_registry(&self) -> Option<IanaRegistryType> {
+            self.checked_registry.lock().unwrap().clone()
+        }
+    }
+
+    impl BootstrapStore for RecordingBootstrapStore {
+        fn has_bootstrap_registry(
+            &self,
+            reg_type: &IanaRegistryType,
+        ) -> Result<bool, RdapClientError> {
+            *self.checked_registry.lock().unwrap() = Some(reg_type.clone());
+            self.inner.has_bootstrap_registry(reg_type)
+        }
+
+        fn put_bootstrap_registry(
+            &self,
+            reg_type: &IanaRegistryType,
+            registry: IanaRegistry,
+            http_data: HttpData,
+        ) -> Result<(), RdapClientError> {
+            self.inner
+                .put_bootstrap_registry(reg_type, registry, http_data)
+        }
+
+        fn get_dns_urls(&self, ldh: &str) -> Result<Option<Vec<String>>, RdapClientError> {
+            self.inner.get_dns_urls(ldh)
+        }
+
+        fn get_asn_urls(&self, asn: &str) -> Result<Option<Vec<String>>, RdapClientError> {
+            self.inner.get_asn_urls(asn)
+        }
+
+        fn get_ipv4_urls(&self, ipv4: &str) -> Result<Option<Vec<String>>, RdapClientError> {
+            self.inner.get_ipv4_urls(ipv4)
+        }
+
+        fn get_ipv6_urls(&self, ipv6: &str) -> Result<Option<Vec<String>>, RdapClientError> {
+            self.inner.get_ipv6_urls(ipv6)
+        }
+
+        fn get_tag_urls(&self, tag: &str) -> Result<Option<Vec<String>>, RdapClientError> {
+            self.inner.get_tag_urls(tag)
+        }
+    }
+
     fn make_client() -> Client {
         Client::new(
             reqwest::Client::new(),
@@ -511,7 +601,7 @@ mod test {
 
     fn bootstrap_url(
         client: &Client,
-        store: &MemoryBootstrapStore,
+        store: &dyn BootstrapStore,
         variant: QueryTypeVariant,
     ) -> Result<String, RdapClientError> {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -530,7 +620,7 @@ mod test {
 
     fn bootstrap_url_with_callback(
         client: &Client,
-        store: &MemoryBootstrapStore,
+        store: &dyn BootstrapStore,
         variant: QueryTypeVariant,
     ) -> (Result<String, RdapClientError>, bool) {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -904,8 +994,8 @@ mod test {
         );
     }
 
-    // Bootstrap variants: dispatch to the correct match arm (callback called),
-    // and return Ok or a non-BootstrapUnavailable error.
+    // Bootstrap variants: dispatch to the correct match arm and registry using an
+    // offline, pre-populated in-memory bootstrap store without making network calls.
     #[rstest]
     #[case(QueryTypeVariant::IpV4Addr, IanaRegistryType::RdapBootstrapIpv4)]
     #[case(QueryTypeVariant::IpV6Addr, IanaRegistryType::RdapBootstrapIpv6)]
@@ -952,7 +1042,7 @@ mod test {
     ) {
         // GIVEN
         let client = make_client();
-        let store = make_store();
+        let store = RecordingBootstrapStore::populated();
 
         // Verify the variant maps to the expected registry type
         let actual = variant.bootstrap_registry();
@@ -967,25 +1057,27 @@ mod test {
         // WHEN
         let (result, callback_called) = bootstrap_url_with_callback(&client, &store, variant);
 
-        // THEN — bootstrap variants dispatch correctly (not the catch-all `_` arm).
-        // The callback being called proves the correct match arm was reached.
+        // THEN — bootstrap variants dispatch to the expected registry without
+        // triggering a live network fetch against IANA.
         assert!(
-            callback_called,
-            "Bootstrap variant {:?} (expected registry {:?}) did not reach the correct match arm",
+            !callback_called,
+            "Bootstrap variant {:?} unexpectedly attempted to fetch {:?} over the network",
             variant, expected_registry
         );
-
-        // The result may succeed (Ok), fail with a network error (Client), fail at
-        // the store query (BootstrapError/BootstrapUnavailable from store getters), etc.
-        // The key assertion above (callback_called) proves the correct match arm was reached.
+        let checked = store.checked_registry();
         assert!(
-            matches!(
-                &result,
-                Ok(_)
-                    | Err(RdapClientError::Client(_)
-                        | RdapClientError::BootstrapError(_)
-                        | RdapClientError::BootstrapUnavailable)
-            ),
+            registry_matches(checked.as_ref(), &expected_registry),
+            "Bootstrap variant {:?} checked registry {:?}, expected {:?}",
+            variant,
+            checked,
+            expected_registry
+        );
+
+        // Populated store queries succeed (Ok) or return BootstrapError (e.g.
+        // Entity("X") has no "-TAG" suffix), never BootstrapUnavailable or a
+        // network error.
+        assert!(
+            matches!(&result, Ok(_) | Err(RdapClientError::BootstrapError(_))),
             "Bootstrap variant {:?} (expected registry {:?}) unexpected result: {:?}",
             variant,
             expected_registry,
